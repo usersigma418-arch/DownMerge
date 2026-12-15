@@ -1,14 +1,48 @@
+
 import json
 import os
 import subprocess
+from threading import Thread
+from flask import Flask
 import requests
 import telebot
 
 # Apna asli Bot Token yahan daalein
-BOT_TOKEN = "8454384380:AAGeE4SAl_jMWbObLKHaU4YBx3QeSQoapGo"
+BOT_TOKEN = "8454384380:AAG2n-KkSpo4Q7K9olx7tbI5tQHMdcVWL2Y"
 bot = telebot.TeleBot(BOT_TOKEN)
 
+# --- Render Port Bind Fix ---
+app = Flask(__name__)
+
+
+@app.route("/")
+def home():
+  return "Bot is alive!", 200
+
+
+def run_web_server():
+  port = int(os.environ.get("PORT", 10000))
+  app.run(host="0.0.0.0", port=port)
+
+
+# ----------------------------
+
 user_sessions = {}
+
+
+def normalize_url(raw_text: str):
+  """First URL nikalta hai aur agar https:// nahi hai toh add kar deta hai."""
+  if not raw_text:
+    return None
+  for line in raw_text.splitlines():
+    token = line.strip().split()[0] if line.strip() else ""
+    if not token:
+      continue
+    if token.startswith("http://") or token.startswith("https://"):
+      return token
+    if "." in token and ("/" in token or "amazon" in token or "mp4" in token):
+      return "https://" + token
+  return None
 
 
 @bot.message_handler(commands=["start", "help"])
@@ -17,18 +51,19 @@ def send_welcome(message):
   user_sessions[chat_id] = {"step": "waiting_for_video"}
   bot.reply_to(
       message,
-      "👋 **Welcome!**\n\n🎬 **Step 1:** Pehle mujhe **Video URL** bhejo.",
+      "👋 **Welcome!**\n\n🎬 **Step 1:** Pehle mujhe **Video URL** bhejo"
+      " (`https://` ke saath ya bina bhi chalega).",
       parse_mode="Markdown",
   )
 
 
-@bot.message_handler(
-    func=lambda message: message.text
-    and ("http://" in message.text or "https://" in message.text)
-)
+@bot.message_handler(func=lambda message: bool(message.text))
 def handle_urls(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  url = normalize_url(message.text)
+
+  if not url:
+    return
 
   if chat_id not in user_sessions:
     bot.reply_to(
@@ -41,7 +76,7 @@ def handle_urls(message):
   current_step = user_sessions[chat_id].get("step")
 
   if current_step == "waiting_for_video":
-    user_sessions[chat_id]["video_url"] = text
+    user_sessions[chat_id]["video_url"] = url
     user_sessions[chat_id]["step"] = "waiting_for_audio"
     bot.reply_to(
         message,
@@ -52,7 +87,7 @@ def handle_urls(message):
 
   elif current_step == "waiting_for_audio":
     video_url = user_sessions[chat_id]["video_url"]
-    audio_url = text
+    audio_url = url
     user_sessions[chat_id] = {}
 
     msg = bot.reply_to(
@@ -75,6 +110,7 @@ def handle_urls(message):
 
       # 1. Download Video
       r_vid = requests.get(video_url, headers=headers, stream=True, timeout=120)
+      r_vid.raise_for_status()
       with open(vid_file, "wb") as f:
         for chunk in r_vid.iter_content(chunk_size=1024 * 1024):
           if chunk:
@@ -88,6 +124,7 @@ def handle_urls(message):
           parse_mode="Markdown",
       )
       r_aud = requests.get(audio_url, headers=headers, stream=True, timeout=120)
+      r_aud.raise_for_status()
       with open(aud_file, "wb") as f:
         for chunk in r_aud.iter_content(chunk_size=1024 * 1024):
           if chunk:
@@ -116,11 +153,11 @@ def handle_urls(message):
 
       file_size_mb = os.path.getsize(out_file) / (1024 * 1024)
 
-      # 4. Strict 48MB Based Splitting Check
-      if file_size_mb > 42:
+      # 4. Safe Splitting Check (~40MB target so bitrate spikes never cross 50MB)
+      if file_size_mb > 48:
         bot.edit_message_text(
-            f"📦 File size is `{round(file_size_mb, 2)} MB`. Splitting strictly"
-            " into ~48MB safe parts...",
+            f"📦 File size is `{round(file_size_mb, 2)} MB`. Splitting into"
+            " safe parts...",
             chat_id=chat_id,
             message_id=msg.message_id,
             parse_mode="Markdown",
@@ -141,8 +178,7 @@ def handle_urls(message):
         probe_data = json.loads(probe_res.stdout)
         total_duration = float(probe_data["format"]["duration"])
 
-        # Target part size set to strictly ~48MB chunks
-        target_part_size_mb = 42.0
+        target_part_size_mb = 40.0
         num_parts = int(file_size_mb // target_part_size_mb) + 1
         segment_duration = total_duration / num_parts
 
@@ -212,7 +248,9 @@ def handle_urls(message):
         os.remove(f)
 
 
-print("Clearing webhooks and starting bot...")
-bot.remove_webhook()
-bot.infinity_polling(none_stop=True)
-      
+if __name__ == "__main__":
+  Thread(target=run_web_server, daemon=True).start()
+  print("Clearing webhooks and starting bot...")
+  bot.remove_webhook()
+  bot.infinity_polling(none_stop=True)
+  
